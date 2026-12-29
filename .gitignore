@@ -1,0 +1,8 @@
+.venv/
+.venv-tts/
+.env
+__pycache__/
+*.pyc
+.DS_Store
+test_output.wav
+test_worker.wav
