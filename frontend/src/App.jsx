@@ -20,6 +20,12 @@ function getConnectionError(error) {
   return error.message || "Something went wrong. Please try again.";
 }
 
+function decodeBase64Utf8(value) {
+  const binary = window.atob(value);
+  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
 function App() {
   const [messages, setMessages] = useState([]);
   const [draft, setDraft] = useState("");
@@ -113,9 +119,11 @@ function App() {
         throw new Error(await getResponseError(response));
       }
 
-      const transcription =
-        response.headers.get("X-Customer-Message") ||
-        "Audio received, but no transcription was returned.";
+      const encodedTranscription = response.headers.get("X-Customer-Message-B64");
+      const transcription = encodedTranscription
+        ? decodeBase64Utf8(encodedTranscription)
+        : response.headers.get("X-Customer-Message") ||
+          "Audio received, but no transcription was returned.";
       const audioBlob = await response.blob();
 
       setMessages((current) => [

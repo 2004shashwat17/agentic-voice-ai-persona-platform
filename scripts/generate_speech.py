@@ -1,3 +1,4 @@
+
 import sys
 
 import numpy as np
@@ -16,7 +17,10 @@ def main():
     speed = float(sys.argv[3])
     output_path = sys.argv[4]
 
-    pipeline = KPipeline(lang_code="a")
+    # Automatically select language based on voice prefix.
+    language_code = voice[0]
+
+    pipeline = KPipeline(lang_code=language_code)
 
     generator = pipeline(
         text,

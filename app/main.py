@@ -1,6 +1,7 @@
 import httpx
 import os
 import tempfile
+import base64
 
 from fastapi import FastAPI, HTTPException, File, UploadFile, Response
 from pydantic import BaseModel
@@ -128,13 +129,19 @@ async def synthesize_voice(request: SpeechRequest):
             speed=request.speed,
         )
 
+        encoded_customer_message = base64.b64encode(
+            request.text.encode("utf-8")
+        ).decode("ascii")
+
         return Response(
             content=audio_bytes,
             media_type="audio/wav",
             headers={
-                "Content-Disposition": "attachment; filename=generated_speech.wav"
+                "Content-Disposition": "attachment; filename=voice_response.wav",
+                "X-Customer-Message-B64": encoded_customer_message,
             },
         )
+
 
     except Exception as exc:
         raise HTTPException(
@@ -200,6 +207,12 @@ async def voice_conversation(file: UploadFile = File(...)):
             customer_message=customer_message,
         )
 
+        print("\n========== AI RESPONSE DEBUG ==========")
+        print("CUSTOMER RAW:", transcription["text"])
+        print("CUSTOMER MESSAGE:", customer_message)
+        print("AI RESPONSE TEXT:", agent_response)
+        print("======================================\n")
+
         audio_bytes = synthesize_speech(
             text=agent_response,
             voice="af_heart",
@@ -211,7 +224,9 @@ async def voice_conversation(file: UploadFile = File(...)):
             media_type="audio/wav",
             headers={
                 "Content-Disposition": "attachment; filename=voice_response.wav",
-                "X-Customer-Message": customer_message,
+                "X-Customer-Message-B64": base64.b64encode(
+                    customer_message.encode("utf-8")
+                ).decode("ascii"),
             },
         )
 
