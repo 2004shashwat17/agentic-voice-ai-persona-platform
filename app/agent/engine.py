@@ -1,7 +1,7 @@
 import httpx
 
 from app.agent.config import AGENT_CONFIG
-
+from app.knowledge_base.retriever import retrieve_knowledge
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MODEL_NAME = "qwen2.5:7b"
@@ -44,18 +44,31 @@ async def generate_response(session_id: str, customer_message: str) -> str:
     # Get existing history for this session, or create a new one.
     history = conversation_memory.setdefault(session_id, [])
 
+    # Retrieve relevant product knowledge for the customer's question.
+    knowledge = retrieve_knowledge(customer_message)
+
+    # Create a context string from the retrieved knowledge.
+    knowledge_context = "\n\n".join(knowledge)
+
     # Prepare the messages sent to Ollama.
     messages = [
-        {
-            "role": "system",
-            "content": build_system_prompt(),
-        },
-        *history,
-        {
-            "role": "user",
-            "content": customer_message,
-        },
-    ]
+    {
+        "role": "system",
+        "content": (
+            build_system_prompt()
+            + "\n\nRelevant Knowledge Base:\n"
+            + knowledge_context
+            + "\n\nUse the relevant knowledge above to answer the customer. "
+            "If the answer is not available, say you don't have that information "
+            "and offer to connect them with the sales team."
+        ),
+    },
+    *history,
+    {
+        "role": "user",
+        "content": customer_message,
+    },
+]
 
     payload = {
         "model": MODEL_NAME,

@@ -1,0 +1,29 @@
+Company Name: Dropproof Labs Pvt Ltd.
+
+Product Name: Dropproof.app
+
+DropProof is a logistics management platform designed to help businesses manage deliveries, fleet operations, and last-mile logistics.
+
+Key Features:
+- Real-time vehicle tracking
+- Delivery management
+- Route optimization
+- Fleet management
+- Driver management
+- Proof of delivery
+- Analytics and reporting
+
+Target Customers:
+- Logistics companies
+- Transporters
+- Fleet operators
+- E-commerce businesses
+
+Pricing:
+DropProof offers a pay-per-delivery pricing model.
+There are no long-term commitments.
+Customers are not charged per vehicle.
+Advanced modules are optional add-ons.
+
+AI Voice Agent Objective:
+The AI voice agent should understand customer logistics requirements, explain DropProof features, qualify leads, and schedule product demonstrations.
