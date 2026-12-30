@@ -1,12 +1,12 @@
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
 
 
-TTS_PYTHON = Path(__file__).resolve().parents[2] / ".venv-tts" / "bin" / "python"
 TTS_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "generate_speech.py"
 
 
@@ -20,7 +20,7 @@ def synthesize_speech(text: str, voice: str = "af_heart", speed: float = 1.0) ->
     try:
         subprocess.run(
             [
-                str(TTS_PYTHON),
+                sys.executable,
                 str(TTS_SCRIPT),
                 text,
                 voice,
