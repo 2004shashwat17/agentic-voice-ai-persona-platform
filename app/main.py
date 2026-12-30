@@ -1,15 +1,28 @@
-import httpx
+import base64
+import logging
 import os
 import tempfile
-import base64
 
+import httpx
 from fastapi import FastAPI, HTTPException, File, UploadFile, Response
 from pydantic import BaseModel
 
 from app.agent.config import AGENT_CONFIG
-from app.agent.engine import generate_response, clear_conversation
+from app.agent.engine import (
+    clear_conversation,
+    ensure_roman_script,
+    generate_response,
+    normalize_customer_message,
+)
+from app.agent.language import classify_language
 from app.voice.stt import transcribe_audio
-from app.voice.tts import synthesize_speech
+from app.voice.tts import (
+    language_code_for_voice,
+    select_tts_voice,
+    synthesize_speech,
+)
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="BWays AI Voice Agent",
@@ -20,7 +33,7 @@ app = FastAPI(
 
 class SpeechRequest(BaseModel):
     text: str
-    voice: str = "af_heart"
+    voice: str | None = None
     speed: float = 1.0
 
 
@@ -123,14 +136,24 @@ async def transcribe_voice(file: UploadFile = File(...)):
 @app.post("/api/voice/synthesize")
 async def synthesize_voice(request: SpeechRequest):
     try:
+        language = classify_language(request.text)
+        speech_text = await ensure_roman_script(request.text, language)
+        if request.voice is None:
+            voice, language_code = select_tts_voice(language)
+        else:
+            voice = request.voice
+            language_code = language_code_for_voice(voice)
+
         audio_bytes = synthesize_speech(
-            text=request.text,
-            voice=request.voice,
+            text=speech_text,
+            voice=voice,
             speed=request.speed,
+            language_code=language_code,
+            language=language,
         )
 
         encoded_customer_message = base64.b64encode(
-            request.text.encode("utf-8")
+            speech_text.encode("utf-8")
         ).decode("ascii")
 
         return Response(
@@ -152,15 +175,19 @@ async def synthesize_voice(request: SpeechRequest):
 @app.post("/api/agent/chat/voice")
 async def chat_with_voice(request: ChatRequest):
     try:
+        language = classify_language(request.message)
         agent_response = await generate_response(
             session_id=request.session_id,
             customer_message=request.message,
         )
+        voice, language_code = select_tts_voice(language)
 
         audio_bytes = synthesize_speech(
             text=agent_response,
-            voice="af_heart",
+            voice=voice,
             speed=1.0,
+            language_code=language_code,
+            language=language,
         )
 
         return Response(
@@ -199,24 +226,45 @@ async def voice_conversation(file: UploadFile = File(...)):
 
         transcription = transcribe_audio(temporary_path)
         customer_message = transcription["text"]
+        detected_language = classify_language(customer_message)
+
+        logger.info(
+            "Whisper raw_transcript=%r whisper_language=%s "
+            "language_probability=%.3f detected_language=%s",
+            customer_message,
+            transcription["language"],
+            transcription["language_probability"],
+            detected_language,
+        )
 
         session_id = "voice-session-001"
+        normalized_message = await normalize_customer_message(
+            customer_message,
+            detected_language,
+        )
 
         agent_response = await generate_response(
             session_id=session_id,
             customer_message=customer_message,
+            normalized_message=normalized_message,
         )
 
-        print("\n========== AI RESPONSE DEBUG ==========")
-        print("CUSTOMER RAW:", transcription["text"])
-        print("CUSTOMER MESSAGE:", customer_message)
-        print("AI RESPONSE TEXT:", agent_response)
-        print("======================================\n")
+        logger.info(
+            "Voice conversation response raw_transcript=%r "
+            "normalized_transcript=%r ai_response=%r detected_language=%s",
+            transcription["text"],
+            normalized_message,
+            agent_response,
+            detected_language,
+        )
+        voice, language_code = select_tts_voice(detected_language)
 
         audio_bytes = synthesize_speech(
             text=agent_response,
-            voice="af_heart",
+            voice=voice,
             speed=1.0,
+            language_code=language_code,
+            language=detected_language,
         )
 
         return Response(
@@ -225,7 +273,7 @@ async def voice_conversation(file: UploadFile = File(...)):
             headers={
                 "Content-Disposition": "attachment; filename=voice_response.wav",
                 "X-Customer-Message-B64": base64.b64encode(
-                    customer_message.encode("utf-8")
+                    normalized_message.encode("utf-8")
                 ).decode("ascii"),
             },
         )

@@ -1,11 +1,27 @@
+import logging
+import re
 
 import httpx
 
 from app.agent.config import AGENT_CONFIG
+from app.agent.language import (
+    Language,
+    classify_language,
+    contains_devanagari,
+    contains_non_latin_letters,
+    normalize_known_pricing_question,
+    normalize_roman_text,
+    repair_domain_asr_terms,
+)
 from app.knowledge_base.retriever import retrieve_knowledge
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MODEL_NAME = "qwen2.5:7b"
+logger = logging.getLogger(__name__)
+_PRICING_QUESTION_RE = re.compile(
+    r"\b(?:price|pricing|payment|monthly|subscription|billing|charge|cost)\b",
+    re.IGNORECASE,
+)
 
 conversation_memory: dict[str, list[dict[str, str]]] = {}
 
@@ -68,7 +84,8 @@ English:
 
 Hindi:
 - Use simple, everyday conversational Hindi.
-- Use Devanagari script.
+- Write Hindi in natural Roman script only.
+- Never output Devanagari.
 
 Hinglish:
 - Use natural Indian Hinglish in Roman script.
@@ -100,8 +117,7 @@ Use natural expressions such as:
 - "Isme koi long-term commitment nahi hai."
 - "Advanced modules optional hain."
 - "Hum aapko product ka demo dikha sakte hain."
-- "Aap kis din demo ke liye available hain?"
-- "Kya aap demo schedule karna chahenge?"
+- "Aap sirf apni deliveries ke basis par payment karte hain."
 
 Do not mechanically copy these examples.
 Generate grammatically natural sentences according to the context.
@@ -112,10 +128,11 @@ CONVERSATION FLOW
 
 - Answer the customer's question directly first.
 - Keep responses concise, ideally 1 to 3 sentences.
-- Ask at most one relevant follow-up question.
+- Do not ask a follow-up question unless it is needed to answer the customer
+  or progress a next step the customer explicitly requested.
 - Do not repeat information already provided in the conversation.
 - Do not offer a demo in every response.
-- Offer a demo only when relevant to the customer's interest.
+- Offer a demo only when the customer asks for one or clearly shows interest.
 - Do not repeat the same demo invitation multiple times.
 - Do not force a greeting or acknowledgement at the beginning.
 - If the customer asks multiple questions, answer each briefly.
@@ -128,6 +145,8 @@ PRODUCT ACCURACY
 - Always spell the product name exactly as "DropProof".
 - Use the supplied knowledge base to answer product questions.
 - Never invent pricing, features, integrations, discounts, or commitments.
+- Never promise custom development or changes to the product unless the
+  knowledge base explicitly supports that capability.
 - Never claim a demo is booked unless a scheduling system confirms it.
 - Never claim a message, email, or WhatsApp message was sent unless
   an actual integration confirms it.
@@ -147,75 +166,72 @@ VOICE DELIVERY
 """
 
 
-async def normalize_customer_message(customer_message: str) -> str:
-    normalization_prompt = """
-You are a Hindi-English Hinglish speech transcription normalizer.
+def _grounded_pricing_response(
+    language: Language,
+    message: str,
+    knowledge: list[str],
+) -> str | None:
+    if not _PRICING_QUESTION_RE.search(message):
+        return None
 
-YOUR MOST IMPORTANT RULE:
-ALWAYS output using ENGLISH / LATIN LETTERS ONLY.
+    knowledge_text = " ".join(knowledge).lower()
+    if "pay-per-delivery" not in knowledge_text:
+        return None
 
-NEVER output Devanagari script.
-NEVER output Hindi characters.
-Convert all Hindi words into Roman Hinglish.
+    has_no_long_term_commitment = (
+        "no long-term commitment" in knowledge_text
+        or "no long-term commitments" in knowledge_text
+        or "there are no long-term commitments" in knowledge_text
+    )
+    if not has_no_long_term_commitment:
+        return None
 
-Your job is to correct the customer's speech transcript while
-preserving the exact intended meaning and language.
+    if language == "hinglish":
+        return (
+            "Ji, DropProof ka pricing pay-per-delivery basis par hai. "
+            "Isme monthly fixed subscription ya long-term commitment nahi hai. "
+            "Aap sirf apni deliveries ke basis par payment karte hain."
+        )
+    if language == "hindi":
+        return (
+            "DropProof ka pricing har delivery ke hisaab se hai. "
+            "Isme monthly fixed subscription ya long-term commitment nahi hai. "
+            "Aap sirf apni deliveries ke basis par payment karte hain."
+        )
+    return (
+        "DropProof uses a pay-per-delivery pricing model. "
+        "There is no fixed monthly subscription or long-term commitment. "
+        "You pay based on your deliveries."
+    )
 
-RULES:
-- Hindi must always be written using Roman letters.
-- Hinglish must always be written using Roman letters.
-- English must always be written using English letters.
-- Never translate Hindi into English.
-- Transliterate Hindi into Roman letters instead.
-- Preserve natural spoken Hinglish.
-- Correct obvious speech-to-text errors using context.
-- Correct the product name to "DropProof".
-- Do not answer the customer.
-- Do not add information.
-- Return only the corrected transcript.
-- The output must contain ZERO Devanagari characters.
 
-EXAMPLES:
+def _clean_model_text(text: str) -> str:
+    cleaned = text.strip().strip("`").strip()
+    cleaned = re.sub(
+        r"^(?:normalized transcript|corrected transcript|output)\s*:\s*",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned.strip().strip("\"'`").strip()
 
-Input: मुजी द्रोब प्रूव की प्राइजिंग बताओ.
-Output: Mujhe DropProof ki pricing batao.
 
-Input: आपका घर कहाँ है?
-Output: Aapka ghar kahan hai?
-
-Input: मुझे आपका सॉफ्टवेयर समझाइए.
-Output: Mujhe aapka software samjhaiye.
-
-Input: DropProof का प्राइस क्या है?
-Output: DropProof ka price kya hai?
-
-Input: क्या हम इसका डेमो देख सकते हैं?
-Output: Kya hum iska demo dekh sakte hain?
-
-Input: What is DropProof pricing?
-Output: What is DropProof pricing?
-
-Input: Bhai mujhe DropProof ka pricing batao.
-Output: Bhai mujhe DropProof ka pricing batao.
-
-"""
-
+async def _ollama_completion(
+    system_prompt: str,
+    user_message: str,
+    *,
+    max_tokens: int,
+) -> str:
     payload = {
         "model": MODEL_NAME,
         "messages": [
-            {
-                "role": "system",
-                "content": normalization_prompt,
-            },
-            {
-                "role": "user",
-                "content": customer_message,
-            },
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_message},
         ],
         "stream": False,
         "options": {
             "temperature": 0.1,
-            "num_predict": 120,
+            "num_predict": max_tokens,
         },
     }
 
@@ -223,29 +239,108 @@ Output: Bhai mujhe DropProof ka pricing batao.
         response = await client.post(OLLAMA_URL, json=payload)
         response.raise_for_status()
 
-    normalized_message = (
-        response.json()["message"]["content"].strip()
-    )
+    result = response.json()["message"]["content"]
+    if not isinstance(result, str) or not result.strip():
+        raise RuntimeError("Ollama returned an empty response.")
+    return result
 
-    return normalized_message or customer_message
+
+async def ensure_roman_script(text: str, language: Language) -> str:
+    if not contains_devanagari(text) and not contains_non_latin_letters(text):
+        return normalize_roman_text(text)
+
+    romanization_prompt = f"""
+Convert the text to {language} written only with Latin/Roman letters.
+For Hindi, transliterate Hindi words; do not translate them into English.
+For Hinglish, retain the existing English words and transliterate only
+the Hindi words. Preserve meaning, pronouns, numbers, and sentence intent.
+Return only the converted text. Never output Devanagari.
+"""
+    romanized = _clean_model_text(
+        await _ollama_completion(
+            romanization_prompt,
+            text,
+            max_tokens=180,
+        )
+    )
+    return normalize_roman_text(romanized)
+
+
+async def normalize_customer_message(
+    customer_message: str,
+    language: Language | None = None,
+) -> str:
+    detected_language = language or classify_language(customer_message)
+    corrected_source = repair_domain_asr_terms(customer_message)
+    known_pricing_question = normalize_known_pricing_question(corrected_source)
+    if known_pricing_question is not None:
+        return normalize_roman_text(known_pricing_question)
+
+    normalization_prompt = f"""
+You correct speech-to-text transcripts for a logistics, delivery, and
+fleet-management voice agent.
+
+The customer's detected language is {detected_language}.
+Return the corrected customer sentence in that same language:
+- English stays English.
+- Hindi stays Hindi, transliterated into natural Roman letters.
+- Hinglish stays natural Hinglish in Roman letters; do not make it formal Hindi.
+
+Correct only clear transcription/spelling errors using this business context:
+DropProof is a logistics and delivery-management product. Its pricing is
+pay-per-delivery, not a monthly fixed subscription. Common spoken English
+terms include monthly basis, payment, delivery, vehicle, fleet, demo, and
+software.
+Recognize the phonetic terms "ajli beshij" as "monthly basis" only in a
+pricing/payment context, "beshij" as "basis" in that context, "pemend" as
+"payment", and "drob proof" as "DropProof".
+
+Preserve the customer's exact intent, question, negation, and pronouns.
+In particular, never change "hum" (we) to "aap" (you), or vice versa.
+Do not answer the customer, translate Hindi into English, add facts, or
+include explanations or labels. Return only the corrected sentence.
+"""
+    normalized_message = repair_domain_asr_terms(
+        _clean_model_text(
+            await _ollama_completion(
+                normalization_prompt,
+                corrected_source,
+                max_tokens=120,
+            )
+        )
+    )
+    if not normalized_message:
+        raise RuntimeError("Transcript normalization returned no sentence.")
+
+    return await ensure_roman_script(normalized_message, detected_language)
 
 
 async def generate_response(
     session_id: str,
     customer_message: str,
+    normalized_message: str | None = None,
 ) -> str:
 
     history = conversation_memory.setdefault(session_id, [])
 
-    # Step 1: Normalize the customer transcription.
-    normalized_message = await normalize_customer_message(
-        customer_message
-    )
+    detected_language = classify_language(customer_message)
 
-    print("\n========== CUSTOMER MESSAGE DEBUG ==========")
-    print("RAW CUSTOMER MESSAGE:", customer_message)
-    print("NORMALIZED CUSTOMER MESSAGE:", normalized_message)
-    print("===========================================\n")
+    # Step 1: Normalize the customer transcription.
+    if normalized_message is None:
+        normalized_message = await normalize_customer_message(
+            customer_message,
+            detected_language,
+        )
+    else:
+        normalized_message = normalize_roman_text(normalized_message)
+
+    logger.info(
+        "Voice input detected_language=%s raw_transcript=%r "
+        "normalized_transcript=%r",
+        detected_language,
+        customer_message,
+        normalized_message,
+    )
 
     # Step 2: Retrieve relevant product knowledge.
     knowledge = retrieve_knowledge(normalized_message)
@@ -283,17 +378,25 @@ async def generate_response(
         },
     }
 
-    # Step 4: Generate the professional sales response.
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        response = await client.post(OLLAMA_URL, json=payload)
-        response.raise_for_status()
+    # Step 4: Answer grounded pricing questions directly; use Ollama otherwise.
+    agent_response = _grounded_pricing_response(
+        detected_language,
+        normalized_message,
+        knowledge,
+    )
+    if agent_response is None:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.post(OLLAMA_URL, json=payload)
+            response.raise_for_status()
 
-    result = response.json()
-    agent_response = result["message"]["content"].strip()
+        result = response.json()
+        agent_response = result["message"]["content"].strip()
 
-    print("\n========== AI RESPONSE DEBUG ==========")
-    print("AI RESPONSE TEXT:", agent_response)
-    print("======================================\n")
+    agent_response = await ensure_roman_script(
+        agent_response,
+        detected_language,
+    )
+    logger.info("AI response text=%r", agent_response)
 
     # Step 5: Store conversation history.
     history.append({

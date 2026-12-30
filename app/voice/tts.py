@@ -1,3 +1,4 @@
+import logging
 import os
 import subprocess
 import sys
@@ -6,28 +7,86 @@ from pathlib import Path
 
 import numpy as np
 
+from app.agent.language import Language, validate_roman_script
+
 
 TTS_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "generate_speech.py"
+logger = logging.getLogger(__name__)
+
+KOKORO_LANGUAGE_NAMES = {
+    "a": "American English",
+    "b": "British English",
+    "e": "Spanish",
+    "f": "French",
+    "h": "Hindi",
+    "i": "Italian",
+    "j": "Japanese",
+    "p": "Brazilian Portuguese",
+    "z": "Mandarin Chinese",
+}
+
+TTS_VOICES: dict[Language, tuple[str, str]] = {
+    "english": ("af_heart", "a"),
+    "hindi": ("hf_alpha", "h"),
+    "hinglish": ("hf_alpha", "h"),
+}
 
 
-def synthesize_speech(text: str, voice: str = "af_heart", speed: float = 1.0) -> bytes:
-    if not text.strip():
-        raise ValueError("Text cannot be empty")
+def select_tts_voice(language: Language) -> tuple[str, str]:
+    return TTS_VOICES[language]
+
+
+def language_code_for_voice(voice: str) -> str:
+    language_code = voice[:1]
+    if language_code not in KOKORO_LANGUAGE_NAMES:
+        raise ValueError(f"Unsupported Kokoro voice language prefix: {voice!r}")
+    return language_code
+
+
+def synthesize_speech(
+    text: str,
+    voice: str = "af_heart",
+    speed: float = 1.0,
+    language_code: str | None = None,
+    language: Language | None = None,
+) -> bytes:
+    text = validate_roman_script(text)
+    selected_language_code = language_code or language_code_for_voice(voice)
+    if selected_language_code not in KOKORO_LANGUAGE_NAMES:
+        raise ValueError(
+            f"Unsupported Kokoro language code: {selected_language_code!r}"
+        )
+    if language_code_for_voice(voice) != selected_language_code:
+        raise ValueError(
+            f"Kokoro voice {voice!r} does not match language "
+            f"{selected_language_code!r}."
+        )
+
+    logger.info(
+        "TTS selected voice_id=%s language_code=%s language=%s content_language=%s",
+        voice,
+        selected_language_code,
+        KOKORO_LANGUAGE_NAMES[selected_language_code],
+        language,
+    )
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as temp_file:
         output_path = temp_file.name
 
     try:
         try:
+            command = [
+                sys.executable,
+                str(TTS_SCRIPT),
+                text,
+                voice,
+            ]
+            if language is not None:
+                command.append(language)
+            command.extend([str(speed), output_path])
+
             subprocess.run(
-                [
-                    sys.executable,
-                    str(TTS_SCRIPT),
-                    text,
-                    voice,
-                    str(speed),
-                    output_path,
-                ],
+                command,
                 check=True,
                 capture_output=True,
                 text=True,
