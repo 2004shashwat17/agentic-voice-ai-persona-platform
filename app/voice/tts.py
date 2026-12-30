@@ -18,19 +18,27 @@ def synthesize_speech(text: str, voice: str = "af_heart", speed: float = 1.0) ->
         output_path = temp_file.name
 
     try:
-        subprocess.run(
-            [
-                sys.executable,
-                str(TTS_SCRIPT),
-                text,
-                voice,
-                str(speed),
-                output_path,
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(TTS_SCRIPT),
+                    text,
+                    voice,
+                    str(speed),
+                    output_path,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            output = exc.stderr or exc.stdout or ""
+            details = next(
+                (line.strip() for line in reversed(output.splitlines()) if line.strip()),
+                f"Speech generator exited with status {exc.returncode}",
+            )
+            raise RuntimeError(f"Speech generation failed: {details}") from exc
 
         with open(output_path, "rb") as audio_file:
             return audio_file.read()
